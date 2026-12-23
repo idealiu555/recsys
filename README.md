@@ -1,10 +1,10 @@
 # FunRec Recsys
 
-一个完整的电影推荐系统示例项目，涵盖离线训练、在线服务、前端展示的全流程实现。默认使用 MovieLens-1M 数据集，也可换用 `synthetic/` 生成的虚构片库（见「数据集」）。
+基于 PyTorch 的电影推荐系统，涵盖离线训练、在线服务、前端展示的全流程实现。默认使用 MovieLens-1M 数据集，也可换用 `synthetic/` 生成的虚构片库（见「数据集」）。
 
 **核心特性**：
 - **多路召回**：YoutubeDNN 向量召回 + I2I 相似度召回 + 偏好类目召回，Snake Merge 融合
-- **精准排序**：DeepFM 点击率预测模型
+- **精准排序**：DeepFM 和 FM，可按请求切换
 - **冷启动处理**：UCB 类型探索算法，平衡探索与利用
 - **多样性重排**：类型/年代连续打散，避免信息茧房
 - **完整工程链路**：特征工程 → 模型训练 → 在线服务 → 前端交互
@@ -15,11 +15,11 @@
 **前端**：首页推荐、电影详情、搜索、用户认证、个人中心
 
 **离线流水线** (`backend/offline/`)：
-- 特征工程 → 召回模型训练（YoutubeDNN）→ 排序模型训练（DeepFM）
-- 模型部署（本地目录）→ 特征上线（Redis）
+- 特征工程 → 召回模型训练（YoutubeDNN）→ 排序模型训练（DeepFM、FM）
+- 特征上线（Redis）→ 模型部署（本地目录）
 
 **在线流水线** (`backend/online/`)：
-- 冷启动检测 → 多路召回（YoutubeDNN + I2I + 偏好类目）→ 精排（DeepFM）→ 重排（打散）→ 结果组装
+- 冷启动检测 → 多路召回（YoutubeDNN + I2I + 偏好类目）→ 精排（DeepFM 或 FM）→ 重排（打散）→ 结果组装
 
 **存储**：PostgreSQL（业务数据）、Redis（特征缓存）、Elasticsearch（搜索索引）
 
@@ -46,7 +46,7 @@
 
 ### 3. 运行infra
 ```bash
-docker compose up --build
+docker compose up --build -d
 ```
 
 ### 4. 加载数据
@@ -56,7 +56,7 @@ docker compose up --build
 cd backend
 ```
 
-* 同步依赖（需要 Python 3.11，因为 TensorFlow 2.15 仅支持该版本）
+* 同步依赖（Python 3.11，依赖版本见 backend/uv.lock）
 ```bash
 uv sync --python 3.11
 ```
@@ -89,18 +89,19 @@ make index-movies-to-elasticsearch
 ```bash
 make run-offline-pipeline
 ```
-此命令会按顺序执行以下步骤：
+命令依次执行共享特征预处理、模型训练、Redis 写入和模型发布。默认更新数据集中的用户，保留 Redis 其他键。切换数据集时应使用独立的缓存目录和 Redis 数据库。
 
-| 步骤 | 说明 | 代码 |
-|------|------|------|
-| **1. 召回特征处理** | 构建用户行为序列、编码类别特征 | `offline/feature/preprocess_retrieval.py` |
-| **2. 排序特征处理** | 构建正负样本（困难负样本+随机负样本） | `offline/feature/preprocess_ranking.py` |
-| **3. 召回模型训练** | 训练 YoutubeDNN 双塔模型 | `offline/training/train_retrieval.py` |
-| **4. 排序模型训练** | 训练 DeepFM 点击率预测模型 | `offline/training/train_ranking.py` |
-| **5. 特征上线** | 写入 Redis：用户画像、行为历史、偏好类目 | `offline/storage/redis_ingest.py` |
-| **6. 模型部署** | 部署到本地共享目录：模型文件、向量、词表 | `offline/storage/local_deploy.py` |
+| 模块 | 作用 |
+|---|---|
+| `offline/feature/prepare.py` | 构建词表、电影目录、历史序列和负样本，写入 `samples.pt` |
+| `recsys/models.py` | YouTubeDNN、FM、DeepFM 与精排注册表 |
+| `offline/training/train.py` | 批量训练和评估，在 `saved_models/` 下保存权重、词表和指标 |
+| `offline/storage/redis_ingest.py` | 用户画像、历史和类型偏好 |
+| `offline/storage/local_deploy.py` | 验证后逐个原子替换 `deployed_models/*.pt` |
+| `online/recall/vector.py` | 在线用户向量和 I2I 共用归一化电影向量表 |
+| `online/ranking/service.py` | 按请求选择精排模型，批量打分并保留召回来源 |
 
-> 首次运行约需 5-10 分钟（含模型训练），后续可通过 `--steps` 参数单独运行某个步骤
+模型和样本路径均相对 `FUNREC_PROCESSED_DATA_PATH`。首次使用或数据变更后需要重新运行整个流水线。模型文件自带词表与电影目录，在线进程在下一次调用时自动加载新版本。仅使用可信来源的原始 pickle 数据与模型文件。
 
 ### 5. 检查服务是否正常运行
 
@@ -135,3 +136,44 @@ cd backend
 uv sync --python 3.11 --extra dev
 make test
 ```
+
+## 单独运行推荐算法
+
+在仓库根目录执行以下命令，使用自带合成数据训练全部模型。无需启动数据库、Redis 或搜索服务。示例将数据写入仓库下的 `tmp/quick`，不会更新正式部署的模型。
+
+```bash
+cd backend
+uv sync --frozen --python 3.11
+export FUNREC_RAW_DATA_PATH="$PWD/../tmp/quick/raw"
+export FUNREC_PROCESSED_DATA_PATH="$PWD/../tmp/quick/processed"
+uv run python ../synthetic/generate.py --preset quick --out "$FUNREC_RAW_DATA_PATH"
+uv run python -m offline.pipeline --steps preprocess,train,deploy
+```
+
+默认使用 CPU，训练 3 轮，每批 512 行。Apple Silicon 可以指定 `--device mps`。Linux 锁定 CPU 版 PyTorch。已有样本时，在 `backend` 下执行以下命令即可单独重训和发布 FM。
+
+```bash
+uv run python -m offline.pipeline --steps train,deploy --models fm --epochs 3
+```
+
+- 召回使用最近 10 次历史交互和类型序列预测下一部电影。每名用户最后一个时间点留作评估，报告全片库 Recall@5 和 Recall@10。训练采用均匀负采样和采样校正。
+- 精排按全局时间约 8:2 划分训练集和测试集。评分不低于用户此前平均分减 1 的交互作为正样本，无历史时首次交互记为正样本。保留低分交互作为负样本，每个正样本再从当时未交互的电影中随机选至多两部。同一时间戳内的交互互不可见。
+- 精排报告 AUC、LogLoss 和按样本数加权的 GAUC。GAUC 排除只有一种标签的用户。分数用于预测采样数据中的偏好，不能直接解释为真实曝光点击率。
+
+## 切换精排与接入新模型
+
+根目录 `.env` 中的 `RANKING_MODEL=deepfm` 控制默认模型。修改默认值后重启 API，使用 Compose 时重建后端容器。对单次请求，可通过查询参数覆盖默认模型。以下示例需要先完成上面的 Web 服务部署。
+
+```bash
+curl -X POST 'http://localhost:8000/api/recommendations/recommend?ranking_model=fm&top_k=10' \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":1}'
+```
+
+响应中的 `ranking_strategy` 表示实际策略。少于 5 条历史的用户走冷启动，跳过模型精排。未知模型返回 422。需要精排时，显式指定的模型未部署会返回 503，默认模型不可用时则保留召回顺序并标记 `fallback`。
+
+接入 OneTrans 等单目标模型时：
+
+1. 在 `backend/recsys` 中实现 `nn.Module`，构造器接收各字段的词表大小 `sizes` 和嵌入维度 `dim`。将类注册到 `recsys/models.py` 的 `RANKERS`。
+2. `forward(batch)` 返回形状为 `[B]` 的原始 logits。静态字段见 `recsys/features.py`，每个字段形状为 `[B]`。历史字段 `hist_movie_id`、`hist_genres` 为 `[B, L]`，按从旧到新排列，左侧补 0。用 `batch["hist_movie_id"].ne(0)` 构造有效位置掩码。类型序列是展平后的多值序列，与电影序列不逐位对齐。新增字段时同步更新离线和在线特征构造。
+3. 使用 `--steps train,deploy --models <注册名>` 训练发布，重启 API 加载新增代码。测试中的 `test_sequence_ranker_plugin` 展示了接入流程。多目标任务还需扩展标签、损失、评估及在线分数聚合。

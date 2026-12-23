@@ -1,8 +1,7 @@
 """Elasticsearch 电影搜索服务"""
 
 from typing import List, Dict, Optional
-from elasticsearch import Elasticsearch, AsyncElasticsearch
-from elasticsearch.helpers import async_bulk
+from elasticsearch import Elasticsearch
 import copy
 import logging
 

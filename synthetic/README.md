@@ -37,7 +37,7 @@ FunRec 项目使用的电影数据全部为程序合成的虚构数据：片名�
 
 ## 复现
 
-在 `web_project/backend` 下借用后端的 Python 环境：
+在 `backend` 下借用后端的 Python 环境：
 
 ```bash
 uv run python ../synthetic/generate.py --out <数据目录>                  # 标准版，约 1～2 分钟
@@ -49,7 +49,7 @@ uv run python ../synthetic/generate.py --out <数据目录> --preset quick   # �
 海报（需要本机装有 Chrome；首次运行需要联网，会把开源字体下载到 `~/.cache/funrec-posters/fonts`）：
 
 ```bash
-cd web_project/synthetic
+cd synthetic
 uv run --no-project --with pillow --with jieba python posters.py --out <数据目录>/image
 ```
 

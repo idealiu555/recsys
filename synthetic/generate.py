@@ -5,7 +5,7 @@
 电影的类型、年份、片长、片名和简介来自随代码发布的 catalog.jsonl（由 catalog.py 生成），
 用户和评分的参数都写在本文件和 concepts.py 里，固定随机种子，结果逐字节可复现。
 
-用法（在 web_project/backend 下，借用后端的 Python 环境）：
+用法（在 backend 下，借用后端的 Python 环境）：
 
     uv run python ../synthetic/generate.py --out <输出目录>                    # 标准版
     uv run python ../synthetic/generate.py --out <输出目录> --preset quick     # 快速版
@@ -333,8 +333,8 @@ def write_readme(out, name, st):
 片名、简介、海报、用户和评分均为程序合成，与任何真实的作品、人物和用户无关，不包含演职员信息。
 
 规模：{st['users']} 名用户、{st['movies']} 部电影、{st['ratings']} 条评分。
-生成方式与各文件的说明见 web_project/synthetic/README.md。
-使用时把 web_project/.env（由 .env.example 复制）中的 FUNREC_RAW_DATA_PATH 设为本目录的绝对路径。
+生成方式与各文件的说明见 synthetic/README.md。
+使用时把 .env（由 .env.example 复制）中的 FUNREC_RAW_DATA_PATH 设为本目录的绝对路径。
 """
     (out / 'README.txt').write_text(text, encoding='utf-8')
 

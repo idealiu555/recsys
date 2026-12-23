@@ -1,44 +1,44 @@
-"""
-FunRec 离线流水线
-
-用于执行特征预处理、模型训练、数据导入和模型部署的离线任务。
-"""
+"""Run shared preprocessing, training, optional Redis ingestion and deployment."""
 
 import argparse
-from offline.feature.preprocess_retrieval import run_retrieval_preprocessing
-from offline.feature.preprocess_ranking import run_ranking_preprocessing
-from offline.training.train_retrieval import run_retrieval_training
-from offline.training.train_ranking import run_ranking_training
-from offline.storage.redis_ingest import ingest_to_redis
+
+import torch
+
+from offline.feature.prepare import prepare
 from offline.storage.local_deploy import deploy_local
+from offline.storage.redis_ingest import ingest_to_redis
+from offline.training.train import train
+from recsys.models import RANKERS
+
 
 def main():
-    parser = argparse.ArgumentParser(description="FunRec 离线流水线")
-    parser.add_argument("--steps", type=str, default="all", help="要执行的步骤: all, preprocess, train, ingest, deploy")
-    parser.add_argument("--flush-redis", action="store_true", help="清空 Redis 数据库")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--steps", default="all", help="all or comma-separated preprocess,train,ingest,deploy"
+    )
+    parser.add_argument(
+        "--models", nargs="+", choices=["retrieval", *RANKERS], default=["retrieval", *RANKERS]
+    )
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
+    parser.add_argument("--flush-redis", action="store_true")
     args = parser.parse_args()
-    
-    steps = args.steps.split(",")
-    if "all" in steps:
-        steps = ["retrieval_preprocess", "ranking_preprocess", "retrieval_training", "ranking_training", "ingest", "deploy"]
-        
-    if "retrieval_preprocess" in steps:
-        run_retrieval_preprocessing()
-
-    if "ranking_preprocess" in steps:
-        run_ranking_preprocessing()
-
-    if "retrieval_training" in steps:
-        run_retrieval_training()
-
-    if "ranking_training" in steps:
-        run_ranking_training()
-        
+    stages = {"preprocess", "train", "ingest", "deploy"}
+    steps = stages if args.steps == "all" else set(args.steps.split(","))
+    if not steps <= stages or min(args.epochs, args.batch_size) < 1:
+        parser.error("Invalid steps, epochs or batch size")
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    if "preprocess" in steps:
+        prepare()
+    if "train" in steps:
+        for name in args.models:
+            train(name, args.epochs, args.batch_size, args.device)
     if "ingest" in steps:
-        ingest_to_redis(flush=args.flush_redis)
-        
+        ingest_to_redis(args.flush_redis)
     if "deploy" in steps:
-        deploy_local()
-        
+        deploy_local(args.models)
+
+
 if __name__ == "__main__":
     main()

@@ -67,15 +67,13 @@ services:
       - DATABASE_URL=postgresql://funrec:funrec123@postgres:5432/funrec_db
       - REDIS_URL=redis://redis:6379/0
       - ELASTICSEARCH_URL=http://elasticsearch:9200
-      - MODEL_DEPLOY_DIR=/app/tmp/web_project/deployed_models
+      - MODEL_DEPLOY_DIR=/app/tmp/deployed_models
       - DATA_DIR=/data
       - POSTER_DIR=/data/image
       - DEBUG=true
-      - TF_USE_LEGACY_KERAS=1
-      - PYTHONPATH=/app/src:/app
     volumes:
       - ./backend:/app
-      - ../tmp:/app/tmp      
+      - ${FUNREC_PROCESSED_DATA_PATH}:/app/tmp:ro
       - ${FUNREC_RAW_DATA_PATH}:/data
     depends_on:
       postgres:
