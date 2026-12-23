@@ -54,9 +54,7 @@ services:
       retries: 5
 
   backend:
-    build:
-      context: ./backend
-      dockerfile: dockerfile
+    build: ./backend
     container_name: funrec-backend
     ports:
       - "8000:8000"
@@ -87,9 +85,7 @@ services:
       - funrec-network
 
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: dockerfile
+    build: ./frontend
     container_name: funrec-frontend
     ports:
       - "3000:80"

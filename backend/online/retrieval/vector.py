@@ -7,7 +7,7 @@ import torch
 from online.checkpoints import Checkpoint
 from recsys.features import online_batch
 
-from .base import RecallStrategy
+from .base import RetrievalStrategy
 
 
 class VectorIndex:
@@ -40,12 +40,12 @@ class VectorIndex:
         ]
 
 
-class VectorRecall(RecallStrategy):
+class VectorRetrieval(RetrievalStrategy):
     def __init__(self, index: Checkpoint, channel: str):
         self.index = index
         self.channel = channel
 
-    async def recall(self, user_context, k):
+    async def retrieve(self, user_context, k):
         return await asyncio.to_thread(self._search, user_context, k)
 
     def _search(self, user, k):

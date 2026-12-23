@@ -4,11 +4,12 @@ import argparse
 
 import torch
 
-from offline.feature.prepare import prepare
-from offline.storage.local_deploy import deploy_local
-from offline.storage.redis_ingest import ingest_to_redis
-from offline.training.train import train
-from recsys.models import RANKERS
+from offline.deploy import deploy_local
+from offline.preprocess import load_raw_data, prepare
+from offline.redis_ingest import ingest_to_redis
+from offline.train import train
+from recsys import config
+from recsys.models.registry import RANKERS
 
 
 def main():
@@ -24,18 +25,23 @@ def main():
     parser.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
     parser.add_argument("--flush-redis", action="store_true")
     args = parser.parse_args()
+    args.models = list(dict.fromkeys(args.models))
     stages = {"preprocess", "train", "ingest", "deploy"}
     steps = stages if args.steps == "all" else set(args.steps.split(","))
     if not steps <= stages or min(args.epochs, args.batch_size) < 1:
         parser.error("Invalid steps, epochs or batch size")
     torch.set_num_threads(min(4, torch.get_num_threads()))
+    if steps & {"preprocess", "ingest"}:
+        raw = load_raw_data()
     if "preprocess" in steps:
-        prepare()
+        data = prepare(*raw)
     if "train" in steps:
+        if "preprocess" not in steps:
+            data = torch.load(config.WORK / "samples.pt", weights_only=True, map_location="cpu")
         for name in args.models:
-            train(name, args.epochs, args.batch_size, args.device)
+            train(name, data, args.epochs, args.batch_size, args.device)
     if "ingest" in steps:
-        ingest_to_redis(args.flush_redis)
+        ingest_to_redis(*raw, flush=args.flush_redis)
     if "deploy" in steps:
         deploy_local(args.models)
 

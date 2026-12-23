@@ -1,14 +1,17 @@
 """Select a ranker per request without mutating global model selection."""
 
 import asyncio
-from functools import cache
 
 import torch
 
 from online.checkpoints import Checkpoint
 from recsys import config
 from recsys.features import online_batch
-from recsys.models import RANKERS
+from recsys.models.registry import RANKERS
+
+
+class RankerNotDeployed(FileNotFoundError):
+    """A registered ranker has no published checkpoint."""
 
 
 class RankingService:
@@ -24,15 +27,18 @@ class RankingService:
 
     @torch.inference_mode()
     def _score(self, name, user, candidates, top_k):
-        predictor = self.models[name].get()
+        try:
+            predictor = self.models[name].get()
+        except FileNotFoundError as exc:
+            raise RankerNotDeployed(name) from exc
         batch = online_batch(predictor.schema, user, candidates)
-        scores = predictor.model(batch).sigmoid()
-        if scores.shape != (len(candidates),) or not torch.isfinite(scores).all():
+        logits = predictor.model(batch)
+        if logits.shape != (len(candidates),) or not torch.isfinite(logits).all():
             raise ValueError(f"{name} returned invalid scores")
-        values, positions = scores.topk(min(top_k, len(candidates)))
+        values, positions = logits.topk(min(top_k, len(candidates)))
         return [
             {**candidates[i], "recall_score": candidates[i].get("score", 0.0), "score": value}
-            for i, value in zip(positions.tolist(), values.tolist())
+            for i, value in zip(positions.tolist(), values.sigmoid().tolist())
         ]
 
     async def rank(self, user_features, candidates, top_k=None, strategy=None):
@@ -43,8 +49,3 @@ class RankingService:
             return []
         limit = len(candidates) if top_k is None else top_k
         return await asyncio.to_thread(self._score, name, user_features, candidates, limit)
-
-
-@cache
-def get_ranking_service():
-    return RankingService()

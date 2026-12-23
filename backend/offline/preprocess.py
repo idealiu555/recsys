@@ -12,8 +12,10 @@ def load_raw_data():
     movies, ratings, users = (
         pd.read_pickle(config.DATA / f"{name}.pkl") for name in ("movies", "ratings", "users")
     )
-    ratings["timestamp"] = pd.to_numeric(ratings["timestamp"])
-    ratings["rating"] = pd.to_numeric(ratings["rating"])
+    # Match the DB history order before replacing raw movie IDs with embedding indices.
+    for field in ("user_id", "movie_id", "timestamp", "rating"):
+        ratings[field] = pd.to_numeric(ratings[field])
+    ratings.sort_values(["user_id", "timestamp", "movie_id"], ignore_index=True, inplace=True)
     movies["genres"] = movies["genres"].fillna("").str.split("|", regex=False)
     return movies, ratings, users
 
@@ -77,16 +79,16 @@ def sample_negatives(ids, times, positives, catalog, rng):
     return positives.repeat(2)[valid], draws.ravel()[valid]
 
 
-def prepare(length=10):
-    movies, ratings, users = load_raw_data()
+def prepare(movies, ratings, users, *, length=10):
     if ratings.empty:
         raise ValueError("The ratings table is empty")
     schema, profiles = build_catalog(movies, users, length)
     vocab = schema["vocab"]
-    for k in ("user_id", "movie_id"):
-        ratings[k] = [vocab[k][key(k, x)] for x in ratings[k]]
-    ratings.sort_values(["user_id", "timestamp"], kind="stable", inplace=True)
-    ratings.reset_index(drop=True, inplace=True)
+    # Redis ingestion still needs the original IDs.
+    ratings = ratings.copy(deep=False)
+    for field in ("user_id", "movie_id"):
+        ids = {int(raw): idx for raw, idx in vocab[field].items()}
+        ratings[field] = ratings[field].map(ids).astype("int64")
     n = len(ratings)
     history = np.zeros((n, length), dtype=np.int32)
     hist_genres = np.zeros_like(history)
@@ -127,3 +129,4 @@ def prepare(length=10):
     config.WORK.mkdir(parents=True, exist_ok=True)
     torch.save(data, config.WORK / "samples.pt")
     print(f"Prepared {n} events, {len(data['neg_ids'])} sampled negatives")
+    return data

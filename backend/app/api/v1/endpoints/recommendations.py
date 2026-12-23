@@ -1,10 +1,6 @@
-"""
-推荐 Endpoints
+"""Movie recommendation API."""
 
-轻量级 API 层，处理 HTTP 请求/响应。
-所有业务逻辑都在 online.pipeline 中实现。
-"""
-
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,16 +8,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
+from app.config import settings
 from app.models import Movie, Rating, User
-from online.pipeline import PipelineConfig, RecommendationResult, get_pipeline
-from recsys.models import RANKERS
+from online.pipeline import PipelineConfig, get_pipeline
+from online.ranking import RankerNotDeployed
+from recsys.models.registry import RANKERS
 
 router = APIRouter()
-
-
-# ============================================================================
-# 请求/响应模型（API 契约）
-# ============================================================================
 
 
 class UserFeaturesRequest(BaseModel):
@@ -29,7 +22,7 @@ class UserFeaturesRequest(BaseModel):
 
     user_id: int | None = None
     gender: str | None = None
-    age: int | None = None
+    age: int | str | None = None
     occupation: str | None = None
     zip_code: str | None = None
     hist_movie_ids: list[int] = Field(default_factory=list)
@@ -56,93 +49,36 @@ class RecommendationResponse(BaseModel):
     ranking_strategy: str
 
 
-# ============================================================================
-# 数据访问辅助函数（可移至 repository 层）
-# ============================================================================
+def enrich_user_features(features: UserFeaturesRequest, db: Session) -> dict:
+    user = features.model_dump()
 
-
-async def enrich_user_features(features: UserFeaturesRequest, db: Session) -> dict:
-    """
-    从数据库补充用户特征
-
-    如果请求中未提供历史记录和人口统计信息，则从数据库获取。
-    """
-    feat_dict = features.model_dump()
-
-    if not features.user_id:
-        return feat_dict
-
-    # 如果历史为空，则获取历史
     if not features.hist_movie_ids:
-        recent_ratings = (
-            db.query(Rating)
+        recent = (
+            db.query(Rating.movie_id)
             .filter(Rating.user_id == features.user_id)
-            .order_by(Rating.timestamp.desc())
+            .order_by(Rating.timestamp.desc(), Rating.movie_id.desc())
             .limit(50)
             .all()
         )
-        # 取最近 50 条后反转为时间正序（旧→新），与 Redis history 的存储口径一致
-        feat_dict["hist_movie_ids"] = [r.movie_id for r in reversed(recent_ratings)]
+        user["hist_movie_ids"] = [row.movie_id for row in reversed(recent)]
 
-    # 如果缺少人口统计信息，则获取
-    if not features.gender:
-        user = db.query(User).filter(User.user_id == features.user_id).first()
-        if user:
-            feat_dict["gender"] = user.gender
-            feat_dict["age"] = int(user.age) if user.age and str(user.age).isdigit() else 0
-            feat_dict["occupation"] = user.occupation
-            feat_dict["zip_code"] = user.zip_code
-            feat_dict["preferred_genres"] = user.preferred_genres
-
-    return feat_dict
+    fields = ("gender", "age", "occupation", "zip_code", "preferred_genres")
+    missing = [k for k in fields if user[k] is None or k not in features.model_fields_set]
+    if missing:
+        profile = db.get(User, features.user_id)
+        if profile:
+            for key in missing:
+                user[key] = getattr(profile, key)
+    return user
 
 
-async def get_item_features(movie_ids: list[int], db: Session) -> dict:
-    """获取用于精排和重排序的物品特征"""
-    movies = db.query(Movie).filter(Movie.movie_id.in_(movie_ids)).all()
-    return {
-        m.movie_id: {
-            # 用于精排模型（期望单个类型）
-            "genres": m.genres[0] if m.genres else None,
-            # 用于重排序打散（完整类型列表）
-            "genres_list": m.genres or [],
-            # 物品元数据
-            "isAdult": getattr(m, "is_adult", False),
-            "year": m.year,  # 用于年代打散
-        }
-        for m in movies
-    }
-
-
-def enrich_with_metadata(
-    result: RecommendationResult, db: Session
-) -> list[RecommendationItemResponse]:
-    """为 API 响应补充电影元数据"""
-    movie_ids = [item.movie_id for item in result.items]
-    movies = db.query(Movie).filter(Movie.movie_id.in_(movie_ids)).all()
-    movie_map = {m.movie_id: m for m in movies}
-
-    enriched = []
-    for item in result.items:
-        movie = movie_map.get(item.movie_id)
-        if movie:
-            enriched.append(
-                RecommendationItemResponse(
-                    movie_id=movie.movie_id,
-                    title=movie.title,
-                    genres=movie.genres or [],
-                    score=item.score,
-                    recall_score=item.recall_score,
-                    recall_type=item.recall_type,
-                    poster_url=f"/api/v1/posters/{movie.movie_id}.png",
-                )
-            )
-    return enriched
-
-
-# ============================================================================
-# API 端点
-# ============================================================================
+def load_movies(db: Session, ids: list[int]) -> dict:
+    rows = (
+        db.query(Movie.movie_id, Movie.title, Movie.genres, Movie.is_adult, Movie.year)
+        .filter(Movie.movie_id.in_(ids))
+        .all()
+    )
+    return {row.movie_id: row for row in rows}
 
 
 @router.post("/recommend", response_model=RecommendationResponse)
@@ -153,41 +89,27 @@ async def recommend(
     ranking_model: str | None = Query(None, description="Ranker override"),
     top_k: int = Query(default=20, ge=1, le=100, description="Final results"),
 ):
-    """
-    获取个性化电影推荐
-
-    推荐流水线:
-    1. 从多个召回通道检索约100个多样化候选
-    2. 使用指定或默认的精排模型排序
-    3. 返回 top-k 排序后的推荐结果
-
-    Args:
-        features: 用户特征（user_id、人口统计信息、历史记录）
-        recall_k: 召回候选数量
-        top_k: 最终推荐数量
-
-    Returns:
-        带有电影元数据的排序推荐结果
-    """
-    pipeline = get_pipeline()
-
-    if not pipeline.is_ready:
-        raise HTTPException(status_code=503, detail="推荐服务不可用")
-
+    """Return personalized movies with the strategy actually used."""
     if ranking_model is not None and ranking_model not in RANKERS:
         raise HTTPException(422, detail=f"可选精排模型: {', '.join(RANKERS)}")
 
-    # 从数据库补充用户特征
-    user_features = await enrich_user_features(features, db)
+    user = (
+        await asyncio.to_thread(enrich_user_features, features, db)
+        if features.user_id is not None
+        else features.model_dump()
+    )
+    movies = {}
 
-    # 创建物品特征提供器（闭包引用 db session）
-    async def item_features_provider(movie_ids: list[int]) -> dict:
-        return await get_item_features(movie_ids, db)
+    async def item_features_provider(ids):
+        movies.update(await asyncio.to_thread(load_movies, db, ids))
+        return {
+            mid: {"genres": m.genres or [], "isAdult": m.is_adult, "year": m.year}
+            for mid, m in movies.items()
+        }
 
-    # 运行推荐流水线
     try:
-        result = await pipeline.recommend(
-            user_features=user_features,
+        result = await get_pipeline().recommend(
+            user_features=user,
             item_features_provider=item_features_provider,
             config=PipelineConfig(
                 recall_top_k=recall_k,
@@ -196,12 +118,21 @@ async def recommend(
                 ranking_strategy=ranking_model,
             ),
         )
-    except FileNotFoundError as exc:
+    except RankerNotDeployed as exc:
         raise HTTPException(503, detail="请求的精排模型尚未部署") from exc
 
-    # 为响应补充电影元数据
-    items = enrich_with_metadata(result, db)
-
+    items = [
+        RecommendationItemResponse(
+            movie_id=item.movie_id,
+            title=movies[item.movie_id].title,
+            genres=movies[item.movie_id].genres or [],
+            score=item.score,
+            recall_score=item.recall_score,
+            recall_type=item.recall_type,
+            poster_url=f"{settings.api_prefix}/posters/{item.movie_id}.png",
+        )
+        for item in result.items
+    ]
     return RecommendationResponse(
         items=items, recall_count=result.recall_count, ranking_strategy=result.ranking_strategy
     )
@@ -209,6 +140,4 @@ async def recommend(
 
 @router.get("/health")
 async def health():
-    """推荐服务健康检查"""
-    pipeline = get_pipeline()
-    return pipeline.get_health_status()
+    return get_pipeline().get_health_status()

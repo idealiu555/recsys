@@ -6,19 +6,13 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from .models import RANKERS, YouTubeDNN
+from .models.registry import build_model
 
 
 @dataclass
 class Predictor:
     model: torch.nn.Module
     schema: dict
-
-
-def build(name, schema, dim):
-    factory = YouTubeDNN if name == "retrieval" else RANKERS[name]
-    sizes = {k: len(values) + 1 for k, values in schema["vocab"].items()}
-    return factory(sizes, dim)
 
 
 def save(path, name, model, schema, dim, metrics):
@@ -40,6 +34,6 @@ def load(path, name):
     data = torch.load(path, map_location="cpu", weights_only=True)
     if data["name"] != name:
         raise ValueError(f"Expected {name}, found {data['name']}")
-    model = build(name, data["schema"], data["dim"])
+    model = build_model(name, data["schema"], data["dim"])
     model.load_state_dict(data["weights"])
     return Predictor(model.eval(), data["schema"])

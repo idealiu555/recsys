@@ -4,11 +4,11 @@ import asyncio
 
 from app.services.elasticsearch_service import es_service
 
-from .base import RecallStrategy
+from .base import RetrievalStrategy
 
 
-class UserPreferenceRecallStrategy(RecallStrategy):
-    async def recall(self, user_context, k):
+class GenrePreference(RetrievalStrategy):
+    async def retrieve(self, user_context, k):
         genres = user_context.get("frequent_genres")
         if not genres or es_service.client is None:
             return []

@@ -5,21 +5,15 @@ from collections import Counter
 
 import redis
 
-from offline.feature.prepare import load_raw_data
 from recsys.features import USER_FIELDS
 
 
-def ingest_to_redis(flush=False):
-    movies, ratings, users = load_raw_data()
+def ingest_to_redis(movies, ratings, users, *, flush=False):
     client = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
-    client.ping()
     if flush:
         client.flushdb()
     genres = {int(row.movie_id): row.genres for row in movies.itertuples()}
-    histories = (
-        ratings.sort_values("timestamp", kind="stable").groupby("user_id").movie_id.agg(list)
-    )
-    histories = {int(uid): list(map(int, ids)) for uid, ids in histories.items()}
+    histories = ratings.groupby("user_id", sort=False).movie_id.agg(list).to_dict()
     with client.pipeline() as pipe:
         for i, row in enumerate(users.itertuples(), 1):
             uid = int(row.user_id)

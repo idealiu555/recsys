@@ -1,4 +1,4 @@
-"""All rankers take a batch of encoded fields and return one logit per candidate."""
+"""User tower with shared movie embeddings and sampled softmax."""
 
 import math
 
@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .features import FIELDS, USER_FIELDS
+from recsys.features import USER_FIELDS
 
 
 class YouTubeDNN(nn.Module):
@@ -48,46 +48,3 @@ class YouTubeDNN(nn.Module):
         # Correct the sampled contribution to the softmax denominator.
         scores[:, 1:] += math.log((n - 1) / negatives)
         return F.cross_entropy(scores, torch.zeros_like(target[:, 0]))
-
-
-class FM(nn.Module):
-    def __init__(self, sizes, dim):
-        super().__init__()
-        self.linear = nn.ModuleList(nn.Embedding(sizes[k], 1, padding_idx=0) for k in FIELDS)
-        self.factors = nn.ModuleList(nn.Embedding(sizes[k], dim, padding_idx=0) for k in FIELDS)
-        self.bias = nn.Parameter(torch.zeros(()))
-        for layer in (*self.linear, *self.factors):
-            nn.init.normal_(layer.weight[1:], std=0.02)
-
-    def interactions(self, batch):
-        linear = sum(layer(batch[k]) for k, layer in zip(FIELDS, self.linear))
-        x = torch.stack([layer(batch[k]) for k, layer in zip(FIELDS, self.factors)], dim=1)
-        pairs = (x.sum(1).square() - x.square().sum(1)).sum(1) * 0.5
-        return linear.squeeze(-1) + pairs + self.bias, x
-
-    def forward(self, batch):
-        return self.interactions(batch)[0]
-
-
-class DeepFM(FM):
-    def __init__(self, sizes, dim):
-        super().__init__(sizes, dim)
-        self.deep = nn.Sequential(
-            nn.Linear(len(FIELDS) * dim, 128),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(64, 32),
-            nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(32, 1),
-        )
-
-    def forward(self, batch):
-        fm, x = self.interactions(batch)
-        return fm + self.deep(x.flatten(1)).squeeze(-1)
-
-
-RANKERS = {"deepfm": DeepFM, "fm": FM}
