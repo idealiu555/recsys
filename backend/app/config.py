@@ -1,7 +1,9 @@
 """使用 pydantic-settings 进行配置管理"""
 
+import secrets
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,13 +20,12 @@ class Settings(BaseSettings):
 
     # Redis 配置
     redis_url: str = "redis://localhost:6379/0"
-    redis_ttl: int = 600  # 缓存过期时间：10分钟
 
     # Elasticsearch 配置
     elasticsearch_url: str = "http://localhost:9200"
 
     # 安全配置
-    secret_key: str = "your-secret-key-change-in-production-please-use-long-random-string"
+    secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 10080  # 7天 (7 * 24 * 60)
 

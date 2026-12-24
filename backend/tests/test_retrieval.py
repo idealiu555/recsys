@@ -11,7 +11,7 @@ from recsys.features import online_batch
 def test_vector_index(deployed):
     from online.retrieval.vector import VectorIndex
 
-    predictor = load(config.DEPLOY / "retrieval.pt", "retrieval")
+    predictor = load(config.live_dir() / "retrieval.pt", "retrieval")
     index = VectorIndex(predictor)
     user = {"hist_movie_ids": [deployed[1]]}
     assert index.ids == deployed

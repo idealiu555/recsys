@@ -1,14 +1,5 @@
-"""API 依赖注入"""
+"""Shared FastAPI dependencies."""
 
-from typing import Generator
-from app.database import SessionLocal
+from app.database import get_db
 
-
-def get_db() -> Generator:
-    """数据库会话依赖注入"""
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
+__all__ = ["get_db"]

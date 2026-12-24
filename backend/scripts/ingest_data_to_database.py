@@ -16,7 +16,7 @@ import os
 import pickle
 import sys
 from pathlib import Path
-from typing import Dict, List
+
 import pandas as pd
 from dotenv import load_dotenv
 
@@ -25,16 +25,25 @@ load_dotenv("../.env")
 # 添加父目录到路径以导入模块
 sys.path.append(str(Path(__file__).parent.parent))
 
-from sqlalchemy.orm import Session
 from sqlalchemy import text
-from app.database import SessionLocal, init_db
-from app.models import (
-    User, Movie, Rating, TitleRating,
-    NameBasics, TitleCrew, TitlePrincipal, TitleAka, Genre
-)
+from sqlalchemy.orm import Session
+
 from app.config import settings
 from app.core.security import get_password_hash
+from app.database import SessionLocal, init_db
 from app.dataset import load_profile
+from app.models import (
+    Genre,
+    Movie,
+    NameBasics,
+    Rating,
+    TitleAka,
+    TitleCrew,
+    TitlePrincipal,
+    TitleRating,
+    User,
+)
+from recsys.history import parse_genres
 
 
 def load_pickle_file(file_path: str) -> pd.DataFrame:
@@ -45,7 +54,7 @@ def load_pickle_file(file_path: str) -> pd.DataFrame:
     return df
 
 
-def load_metadata(file_path: str) -> Dict[str, pd.DataFrame]:
+def load_metadata(file_path: str) -> dict[str, pd.DataFrame]:
     """从 pickle 文件加载元数据字典"""
     print(f"加载元数据从 {file_path}...")
     with open(file_path, 'rb') as f:
@@ -92,7 +101,7 @@ def ingest_title_ratings(db: Session, df_title_ratings: pd.DataFrame):
     return title_ratings_dict
 
 
-def ingest_movies(db: Session, df_movies: pd.DataFrame, title_ratings_dict: Dict):
+def ingest_movies(db: Session, df_movies: pd.DataFrame, title_ratings_dict: dict):
     """导入电影数据（关联 IMDb 评分）"""
     print("\n=== Ingesting Movies ===")
     
@@ -100,10 +109,6 @@ def ingest_movies(db: Session, df_movies: pd.DataFrame, title_ratings_dict: Dict
     movies_with_ratings = 0
     
     for idx, row in df_movies.iterrows():
-        # 解析 genres (将管道分隔的字符串转换为列表)
-        genres_str = row.get('genres', '')
-        genres = [g.strip() for g in str(genres_str).split('|') if g.strip()] if pd.notna(genres_str) else []
-        
         # 与 IMDb 评分关联
         imdb_id = row.get('imdb_id')
         imdb_rating = None
@@ -118,7 +123,7 @@ def ingest_movies(db: Session, df_movies: pd.DataFrame, title_ratings_dict: Dict
             imdb_id=imdb_id if pd.notna(imdb_id) else None,
             title=str(row['title']),
             year=int(row['startYear']) if pd.notna(row.get('startYear')) and str(row['startYear']) != '\\N' else None,
-            genres=genres,
+            genres=parse_genres(row.get("genres")),
             description=str(row.get('description', '')),            
             title_type=str(row.get('titleType', 'movie')),
             runtime_minutes=int(row['runtimeMinutes']) if pd.notna(row.get('runtimeMinutes')) and str(row['runtimeMinutes']) != '\\N' else None,
@@ -145,6 +150,9 @@ def ingest_movies(db: Session, df_movies: pd.DataFrame, title_ratings_dict: Dict
         db.commit()
         print(f"插入了 {len(batch)} 条电影")
     
+    db.execute(text("SELECT setval(pg_get_serial_sequence('movies', 'movie_id'), "
+                    "COALESCE(MAX(movie_id), 0) + 1, false) FROM movies"))
+    db.commit()
     print(f"总共导入电影: {len(df_movies)}")
     print(f"有 IMDb 评分的电影: {movies_with_ratings} ({movies_with_ratings/len(df_movies)*100:.1f}%)")
 
@@ -392,21 +400,7 @@ def ingest_genres(db: Session, df_movies: pd.DataFrame):
     """从电影数据中提取唯一类型并导入到类型表"""
     print("\n=== 导入电影类型 ===")
     
-    # 提取所有唯一的电影类型
-    all_genres = set()
-    for genres_str in df_movies['genres']:
-        if pd.notna(genres_str):
-            if isinstance(genres_str, str):
-                genres = [g.strip() for g in genres_str.split('|') if g.strip()]
-            elif isinstance(genres_str, list):
-                genres = [g.strip() for g in genres_str if g.strip()]
-            else:
-                continue
-            all_genres.update(genres)
-    
-    # 过滤掉无效的类型
-    all_genres = {g for g in all_genres if g and g != '(no genres listed)'}
-    
+    all_genres = {g for tags in df_movies["genres"] for g in parse_genres(tags)}
     print(f"Found {len(all_genres)} unique genres: {sorted(all_genres)}")
     
     # 插入类型
@@ -428,7 +422,7 @@ def ingest_genres(db: Session, df_movies: pd.DataFrame):
     return list(all_genres)
 
 
-def create_test_user(db: Session, profile: Dict, email: str = "test@funrec.com", password: str = "test123456"):
+def create_test_user(db: Session, profile: dict, email: str = "test@funrec.com", password: str = "test123456"):
     """创建用于开发的测试超级用户（偏好类型与职业取自数据集设定，缺省为科幻、Engineer）"""
     print("\n=== 创建测试超级用户 ===")
     
@@ -467,7 +461,7 @@ def create_test_user(db: Session, profile: Dict, email: str = "test@funrec.com",
     
     print(f"✓ 测试超级用户创建成功: {email} / {password}")
     print(f"  用户 ID: {test_user.user_id}")
-    print(f"  超级用户: 是")
+    print("  超级用户: 是")
     print(f"  偏好类型: {test_user.preferred_genres}")
     
     return test_user

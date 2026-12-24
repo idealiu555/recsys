@@ -3,9 +3,11 @@ import pandas as pd
 import pytest
 import torch
 
+from offline.dataset import Samples
 from offline.deploy import deploy_local
 from offline.preprocess import load_raw_data, prepare
 from offline.redis_ingest import ingest_to_redis
+from offline.sampling import ranking_samples
 from offline.train import train
 from recsys import config
 from recsys.models.registry import RANKERS
@@ -66,13 +68,25 @@ def redis_client(raw_data, monkeypatch):
 
 
 @pytest.fixture
-def deployed(dataset, samples):
+def deployed(dataset, raw_data):
+    # Ensure all catalog items have training support for the serving tests.
+    movies, ratings, users = raw_data
+    users = pd.concat([users, users.iloc[:1].assign(user_id="310")], ignore_index=True)
+    extra = pd.DataFrame(
+        {"user_id": 310, "movie_id": dataset, "rating": 8, "timestamp": range(-12, 0)}
+    )
+    ratings = pd.concat([ratings, extra], ignore_index=True)
+    samples = prepare(movies, ratings, users, length=3)
     names = ["retrieval", *RANKERS]
+    ranking = ranking_samples(samples)
     for name in names:
-        metrics = train(name, samples, epochs=1, size=5)
-        for metric, value in metrics.items():
-            assert value is not None and 0 <= value < float("inf")
-            if metric != "logloss":
-                assert value <= 1
+        dataset_view = Samples(samples, True) if name == "retrieval" else ranking
+        metrics = train(name, dataset_view, epochs=1, size=5)
+        assert metrics["epoch"] == 1
+        for split in ("validation", "test"):
+            if name == "retrieval":
+                assert 0 <= metrics[split]["recall@10"] <= 1
+            else:
+                assert 0 <= metrics[split]["observed"]["logloss"] < float("inf")
     deploy_local(names)
     return dataset

@@ -1,31 +1,36 @@
-"""Store raw identifiers in chronological order for the online pipeline."""
+"""Bulk refresh of offline profiles, independent of live rating changes."""
 
+import json
 import os
-from collections import Counter
 
+import pandas as pd
 import redis
 
 from recsys.features import USER_FIELDS
+from recsys.history import RECENT, preferences
 
 
-def ingest_to_redis(movies, ratings, users, *, flush=False):
+def ingest_to_redis(movies, ratings, users):
     client = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
-    if flush:
-        client.flushdb()
     genres = {int(row.movie_id): row.genres for row in movies.itertuples()}
-    histories = ratings.groupby("user_id", sort=False).movie_id.agg(list).to_dict()
-    with client.pipeline() as pipe:
+    histories = ratings.groupby("user_id", sort=False).indices
+    movie_ids, scores = ratings.movie_id.to_numpy(), ratings.rating.to_numpy()
+    with client.pipeline(transaction=False) as pipe:
         for i, row in enumerate(users.itertuples(), 1):
             uid = int(row.user_id)
-            ids = histories.get(uid, [])
-            counts = Counter(g for mid in ids for g in genres[mid] if g)
-            profile = {k: str(getattr(row, k)) for k in USER_FIELDS if k != "user_id"}
-            profile["frequent_genres"] = ",".join(g for g, _ in counts.most_common(3))
-            pipe.hset(f"user:{uid}:profile", mapping=profile)
-            key = f"user:{uid}:history"
-            pipe.delete(key)
-            if ids:
-                pipe.rpush(key, *ids)
+            indices = histories.get(uid, [])
+            profile = {
+                k: str(getattr(row, k))
+                for k in USER_FIELDS
+                if k != "user_id" and pd.notna(getattr(row, k))
+            }
+            profile["hist_movie_ids"] = movie_ids[indices].tolist()
+            profile.update(
+                preferences(
+                    (float(scores[j]), genres[movie_ids[j]]) for j in indices[: -RECENT - 1 : -1]
+                )
+            )
+            pipe.set(f"user:{uid}:snapshot", json.dumps(profile))
             if i % 500 == 0:
                 pipe.execute()
         pipe.execute()

@@ -15,8 +15,8 @@ class RankerNotDeployed(FileNotFoundError):
 
 
 class RankingService:
-    def __init__(self):
-        self.models = {name: Checkpoint(name) for name in RANKERS}
+    def __init__(self, directory=None):
+        self.models = {name: Checkpoint(name, directory=directory) for name in RANKERS}
         self.active_strategy = config.DEFAULT_RANKER
         if self.active_strategy not in self.models:
             raise ValueError(f"Unknown RANKING_MODEL: {self.active_strategy}")

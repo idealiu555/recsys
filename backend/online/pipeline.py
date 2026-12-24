@@ -2,13 +2,16 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from functools import cache
+from functools import lru_cache
 from typing import Any
 
-from online.cold_start import get_cold_start_service
+from app.services.elasticsearch_service import es_service
+from online.cold_start import ColdStartService
 from online.ranking import RankerNotDeployed, RankingService
-from online.reranking import get_reranking_service
+from online.reranking import disperse
 from online.retrieval import RetrievalService
+from recsys import config
+from recsys.recall import COLD_THRESHOLD
 
 ItemFeaturesProvider = Callable[[list[int]], Awaitable[dict[int, dict[str, Any]]]]
 
@@ -21,7 +24,7 @@ class PipelineConfig:
     enable_ranking: bool = True
     enable_reranking: bool = True
     enable_cold_start: bool = True
-    cold_start_threshold: int = 5
+    cold_start_threshold: int = COLD_THRESHOLD
     cold_start_top_k: int = 20
 
 
@@ -43,11 +46,10 @@ class RecommendationResult:
 
 
 class RecommendationPipeline:
-    def __init__(self):
-        self.retrieval_service = RetrievalService()
-        self.ranking_service = RankingService()
-        self.reranking_service = get_reranking_service()
-        self.cold_start_service = get_cold_start_service()
+    def __init__(self, directory=None):
+        self.retrieval_service = RetrievalService(directory)
+        self.ranking_service = RankingService(directory)
+        self.cold_start_service = ColdStartService()
 
     async def recommend(
         self,
@@ -57,47 +59,58 @@ class RecommendationPipeline:
     ) -> RecommendationResult:
         cfg = config or PipelineConfig()
         user, seen = await self.retrieval_service.user_context(user_features)
-        cold = (
-            cfg.enable_cold_start
-            and self.cold_start_service.is_ready
-            and len(seen) < cfg.cold_start_threshold
-        )
+        cold = cfg.enable_cold_start and len(seen) < cfg.cold_start_threshold
         if cold:
-            # Cold-start strategies use history only to exclude watched movies.
-            user["hist_movie_ids"] = sorted(seen)
-            candidates = await self.cold_start_service.recommend(user, top_k=cfg.cold_start_top_k)
+            user["hist_movie_ids"] = list(seen)
+            # Hydrate a few extra hits so stale documents don't consume cold-start slots.
+            limit = cfg.cold_start_top_k
+            size = limit + min(limit, 10) if item_features_provider else limit
+            candidates = await self.cold_start_service.recommend(user, top_k=size)
         else:
-            candidates = await self.retrieval_service.retrieve(user, seen, cfg.recall_top_k)
+            limit = cfg.recall_top_k
+            candidates = await self.retrieval_service.retrieve(user, seen, limit)
 
+        # Keep fresh candidates separate until stale hits have been removed.
+        excluded = seen | {item["movie_id"] for item in candidates}
+        fresh = [mid for mid in user.get("fresh_movie_ids", []) if mid not in excluded]
+        channel = "cold_start_type" if cold else "recall_type"
+        fresh = [
+            {"movie_id": mid, "score": 0.0, channel: "fresh"}
+            for mid in fresh[: max(1, limit // 20)]
+        ]
+
+        if (candidates or fresh) and item_features_provider:
+            features = await item_features_provider([c["movie_id"] for c in candidates + fresh])
+
+            def hydrate(items):
+                return [
+                    {**c, **features[c["movie_id"]]} for c in items if c["movie_id"] in features
+                ]
+
+            candidates, fresh = hydrate(candidates), hydrate(fresh)
+
+        candidates = candidates[: limit - len(fresh)] + fresh
         result = RecommendationResult(
-            recall_count=len(candidates),
             ranking_strategy="cold_start" if cold else "none",
             is_cold_start=cold,
+            recall_count=len(candidates),
         )
-        if candidates and item_features_provider:
-            features = await item_features_provider([c["movie_id"] for c in candidates])
-            # Drop stale index entries before top-k so they cannot displace live movies.
-            candidates = [
-                {**c, **features[c["movie_id"]]} for c in candidates if c["movie_id"] in features
-            ]
-
         if not candidates:
             return result
 
         if not cold:
             candidates, result.ranking_strategy = await self._rank(user, candidates, cfg)
 
-        reranker = self.reranking_service
-        if cfg.enable_reranking and reranker and reranker.enabled:
-            candidates = await reranker.rerank(items=candidates, user_features=user)
-            result.reranking_strategies = reranker.strategy_names
+        if cfg.enable_reranking:
+            candidates = disperse(candidates)
+            result.reranking_strategies = ["genre_dispersion", "decade_dispersion"]
 
         result.items = [
             RecommendationItem(
                 movie_id=c["movie_id"],
                 score=c["score"],
                 recall_score=c.get("recall_score", c["score"]),
-                recall_type=c["cold_start_type"] if cold else c["recall_type"],
+                recall_type=c[channel],
             )
             for c in candidates
         ]
@@ -119,13 +132,12 @@ class RecommendationPipeline:
     def get_health_status(self):
         cold = self.cold_start_service
         ranker = self.ranking_service
-        reranker = self.reranking_service
         return {
             "cold_start": {
                 "available": True,
-                "ready": cold.is_ready,
+                "ready": es_service.is_available(),
                 "strategies": cold.strategy_names,
-                "threshold": cold.detector.threshold,
+                "threshold": PipelineConfig.cold_start_threshold,
             },
             "recall": {
                 "available": True,
@@ -138,13 +150,17 @@ class RecommendationPipeline:
                 "strategy": ranker.active_strategy,
             },
             "reranking": {
-                "available": reranker is not None,
-                "ready": reranker is not None and reranker.is_ready,
-                "strategies": reranker.strategy_names if reranker else [],
+                "available": True,
+                "ready": True,
+                "strategies": ["genre_dispersion", "decade_dispersion"],
             },
         }
 
 
-@cache
+@lru_cache(maxsize=1)
+def _pipeline(directory):
+    return RecommendationPipeline(directory)
+
+
 def get_pipeline() -> RecommendationPipeline:
-    return RecommendationPipeline()
+    return _pipeline(config.live_dir())

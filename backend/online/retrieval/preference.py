@@ -3,6 +3,7 @@
 import asyncio
 
 from app.services.elasticsearch_service import es_service
+from recsys.recall import PREFERENCE_RATING
 
 from .base import RetrievalStrategy
 
@@ -19,12 +20,12 @@ class GenrePreference(RetrievalStrategy):
                 "bool": {
                     "filter": [
                         {"terms": {"genres.keyword": genres}},
-                        {"range": {"avg_rating": {"gte": 5}}},
+                        {"range": {"avg_rating": {"gte": PREFERENCE_RATING}}},
                     ]
                 }
             },
             sort=[{"rating_count": "desc"}, {"avg_rating": "desc"}],
-            size=k,
+            size=min(k, 10000),
             _source=["movie_id", "genres", "avg_rating"],
         )
         movies = (hit["_source"] for hit in response["hits"]["hits"])

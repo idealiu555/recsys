@@ -37,12 +37,13 @@ class YouTubeDNN(nn.Module):
     def items(self, ids):
         return F.normalize(self.embeddings["movie_id"](ids), dim=-1)
 
-    def loss(self, batch, negatives=20):
-        # Uniformly sample with replacement from all real IDs except the target.
+    def loss(self, batch, catalog, negatives=20):
+        # Sample only movies available at the training cutoff, skipping the target.
         target = batch["movie_id"][:, None]
-        n = self.embeddings["movie_id"].num_embeddings - 1
-        sampled = torch.randint(1, n, (len(target), negatives), device=target.device)
-        sampled += sampled.ge(target)
+        n = len(catalog)
+        positions = torch.searchsorted(catalog, target.contiguous())
+        sampled = torch.randint(n - 1, (len(target), negatives), device=target.device)
+        sampled = catalog[sampled + sampled.ge(positions)]
         ids = torch.cat((target, sampled), dim=1)
         scores = (self(batch)[:, None] * self.items(ids)).sum(-1) / 0.1
         # Correct the sampled contribution to the softmax denominator.

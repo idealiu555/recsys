@@ -1,11 +1,15 @@
 """Build one shared catalog and causal event table for both training stages."""
 
+import hashlib
+import json
+
 import numpy as np
 import pandas as pd
 import torch
 
 from recsys import config
 from recsys.features import USER_FIELDS, key
+from recsys.history import parse_genres
 
 
 def load_raw_data():
@@ -16,7 +20,7 @@ def load_raw_data():
     for field in ("user_id", "movie_id", "timestamp", "rating"):
         ratings[field] = pd.to_numeric(ratings[field])
     ratings.sort_values(["user_id", "timestamp", "movie_id"], ignore_index=True, inplace=True)
-    movies["genres"] = movies["genres"].fillna("").str.split("|", regex=False)
+    movies["genres"] = movies["genres"].map(parse_genres)
     return movies, ratings, users
 
 
@@ -24,10 +28,10 @@ def build_catalog(movies, users, length):
     vocab = {}
 
     def encode(field, values):
-        keys = [key(field, x) for x in values]
-        mapping = dict.fromkeys(keys)
+        keys = [key(field, x) if pd.notna(x) else None for x in values]
+        mapping = dict.fromkeys(k for k in keys if k is not None)
         vocab[field] = {v: i for i, v in enumerate(mapping, 1)}
-        return [vocab[field][v] for v in keys]
+        return [vocab[field].get(v, 0) for v in keys]
 
     columns = [encode(k, users[k]) for k in USER_FIELDS]
     profiles = [[0] * len(USER_FIELDS), *zip(*columns)]
@@ -40,7 +44,7 @@ def build_catalog(movies, users, length):
     encode("genres", (g for row in genre_lists for g in row if g))
     genres = [[], *[[vocab["genres"][g] for g in row if g] for row in genre_lists]]
     adults = encode("isAdult", movies.isAdult.fillna(0))
-    years = encode("startYear", movies.startYear.fillna(0))
+    years = encode("startYear", pd.to_numeric(movies.startYear, errors="coerce"))
     items = [[0, 0, 0, 0]] + [
         [m, (genres[m] or [0])[0], a, y] for m, a, y in zip(mids, adults, years)
     ]
@@ -63,23 +67,7 @@ def history_windows(ids, ends, genres, length):
     return history, tag_windows
 
 
-def sample_negatives(ids, times, positives, catalog, rng):
-    """Use only interactions observed at or before each positive event."""
-    first = np.full(len(catalog) + 1, np.inf)
-    np.minimum.at(first, ids, times)
-    # Fast path for sparse users. Resample collisions from the actual available set.
-    draws = rng.integers(1, len(catalog) + 1, size=(len(positives), 2))
-    collisions = (draws[:, 0] == draws[:, 1]) | (first[draws] <= times[positives, None]).any(1)
-    for i in np.flatnonzero(collisions):
-        available = catalog[first[1:] > times[positives[i]]]
-        draws[i] = 0
-        count = min(2, len(available))
-        draws[i, :count] = rng.choice(available, size=count, replace=False)
-    valid = draws.ravel() > 0
-    return positives.repeat(2)[valid], draws.ravel()[valid]
-
-
-def prepare(movies, ratings, users, *, length=10):
+def prepare(movies, ratings, users, *, length=config.DEFAULT_HISTORY_LENGTH):
     if ratings.empty:
         raise ValueError("The ratings table is empty")
     schema, profiles = build_catalog(movies, users, length)
@@ -92,27 +80,31 @@ def prepare(movies, ratings, users, *, length=10):
     n = len(ratings)
     history = np.zeros((n, length), dtype=np.int32)
     hist_genres = np.zeros_like(history)
-    clicks = np.zeros(n, dtype=np.float32)
-    last = np.zeros(n, dtype=bool)
-    rng = np.random.default_rng(42)
-    neg_rows, neg_ids = [], []
-    catalog = np.arange(1, len(schema["items"]))
+    bounds = np.empty((n, 2), dtype=np.int64)
+    positive = np.empty(n, dtype=bool)
     for _, group in ratings.groupby("user_id", sort=False):
         rows = group.index.to_numpy()
         ids = group.movie_id.to_numpy()
         times = group.timestamp.to_numpy()
         # Events sharing a timestamp cannot observe one another.
         ends = times.searchsorted(times)
+        bounds[rows, 0] = rows[0]
+        bounds[rows, 1] = rows[0] + ends
         history[rows], hist_genres[rows] = history_windows(ids, ends, schema["genres"], length)
         scores = group.rating.to_numpy()
         means = np.cumsum(np.r_[0.0, scores])[ends] / ends.clip(min=1)
-        clicks[rows] = scores >= means - 1
-        last[rows[times == times[-1]]] = True
+        positive[rows] = scores >= np.maximum(7, means - 1)
 
-        indices, sampled = sample_negatives(ids, times, np.flatnonzero(clicks[rows]), catalog, rng)
-        neg_rows.append(rows[indices])
-        neg_ids.append(sampled)
-
+    fingerprint = hashlib.sha256(json.dumps(schema, separators=(",", ":")).encode())
+    fingerprint.update(profiles.numpy().tobytes())
+    fingerprint.update(
+        pd.util.hash_pandas_object(
+            ratings[["user_id", "movie_id", "timestamp", "rating"]], index=False
+        ).values.tobytes()
+    )
+    schema["dataset_id"] = fingerprint.hexdigest()
+    schema["feature_version"] = config.FEATURE_VERSION
+    schema["label_policy"] = "max(7, prior_mean - 1)"
     data = {
         "schema": schema,
         "profiles": profiles,
@@ -121,12 +113,11 @@ def prepare(movies, ratings, users, *, length=10):
         "time": torch.tensor(ratings.timestamp.values),
         "hist_movie_id": torch.from_numpy(history),
         "hist_genres": torch.from_numpy(hist_genres),
-        "click": torch.from_numpy(clicks),
-        "last": torch.from_numpy(last),
-        "neg_rows": torch.from_numpy(np.concatenate(neg_rows)),
-        "neg_ids": torch.from_numpy(np.concatenate(neg_ids)),
+        "bounds": torch.from_numpy(bounds),
+        "rating": torch.tensor(ratings.rating.values),
+        "positive": torch.from_numpy(positive),
     }
     config.WORK.mkdir(parents=True, exist_ok=True)
     torch.save(data, config.WORK / "samples.pt")
-    print(f"Prepared {n} events, {len(data['neg_ids'])} sampled negatives")
+    print(f"Prepared {n} rating events")
     return data

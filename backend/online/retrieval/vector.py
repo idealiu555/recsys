@@ -15,8 +15,14 @@ class VectorIndex:
     def __init__(self, predictor):
         self.predictor = predictor
         vocab = predictor.schema["vocab"]["movie_id"]
-        self.ids = [int(mid) for mid in sorted(vocab, key=vocab.get)]
-        self.vectors = predictor.model.items(torch.arange(1, len(self.ids) + 1))
+        known = [
+            mid for mid in sorted(vocab, key=vocab.get) if predictor.schema["items"][vocab[mid]][0]
+        ]
+        self.ids = list(map(int, known))
+        self.positions = {mid: i for i, mid in enumerate(self.ids)}
+        self.vectors = predictor.model.items(
+            torch.tensor([vocab[mid] for mid in known], dtype=torch.long)
+        )
 
     @torch.inference_mode()
     def search(self, user, k, channel):
@@ -27,11 +33,11 @@ class VectorIndex:
             history = user.get("hist_movie_ids")
             if not history:
                 return []
-            mid = self.predictor.schema["vocab"]["movie_id"].get(str(history[-1]))
-            if not mid:
+            pos = next((self.positions[m] for m in reversed(history) if m in self.positions), None)
+            if pos is None:
                 return []
-            scores = self.vectors @ self.vectors[mid - 1]
-            scores[mid - 1] = -torch.inf
+            scores = self.vectors @ self.vectors[pos]
+            scores[pos] = -torch.inf
             k = min(k, len(self.ids) - 1)
         values, indices = scores.topk(min(k, len(self.ids)))
         return [

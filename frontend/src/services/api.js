@@ -8,21 +8,11 @@ const api = axios.create({
   timeout: 10000,
 })
 
-// 请求拦截器
-api.interceptors.request.use(
-  (config) => {
-    return config
-  },
-  (error) => {
-    return Promise.reject(error)
-  }
-)
-
 // 响应拦截器
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    console.error('API Error:', error.response?.data || error.message)
+    if (!axios.isCancel(error)) console.error('API Error:', error.response?.data || error.message)
     return Promise.reject(error)
   }
 )
@@ -64,19 +54,11 @@ export const movieApi = {
   },
 
   // 获取个性化推荐（完整流程：召回 → 排序）
-  getRecommendations(userId, topK = 20) {
-    const token = localStorage.getItem('token')
-    return api.post('/recommendations/recommend', 
-      { user_id: userId },
-      { 
-        headers: { 'Authorization': `Bearer ${token}` },
-        params: { top_k: topK }
-      }
-    ).then(response => {
-      // 从响应中提取 items 数组以保持向后兼容
-      // 响应格式: { items: [...], recall_count, ranking_strategy }
-      return { ...response, data: response.data.items }
-    })
+  getRecommendations(token, signal) {
+    return api.post('/recommendations/recommend', {}, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal
+    }).then(response => response.data.items)
   },
 
   // 管理员：创建电影（可选上传海报）

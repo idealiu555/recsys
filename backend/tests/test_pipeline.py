@@ -14,7 +14,6 @@ async def test_http_pipeline(deployed, monkeypatch):
     from app.main import app
     from online.pipeline import get_pipeline
 
-    get_pipeline.cache_clear()
     db = MagicMock()
     db.query.return_value.filter.return_value.all.return_value = [
         SimpleNamespace(movie_id=m, genres=["A"], is_adult=0, year=2001, title=str(m))
@@ -35,7 +34,7 @@ async def test_http_pipeline(deployed, monkeypatch):
         )
 
     try:
-        for name in ("fm", "deepfm", None):
+        for name in ("fm", "deepfm", "onetrans", "tokenformer", None):
             db.query.reset_mock()
             response = await post(name)
             assert response.status_code == 200, response.text
@@ -68,13 +67,12 @@ async def test_http_pipeline(deployed, monkeypatch):
             data = (await post(cold=True)).json()
             assert data["ranking_strategy"] == "cold_start"
             assert data["items"][0]["recall_type"] == "popular_recent"
-        (config.DEPLOY / "deepfm.pt").unlink()
+        (config.live_dir() / "deepfm.pt").unlink()
         assert (await post("deepfm")).status_code == 503
         assert (await post()).json()["ranking_strategy"] == "fallback"
         assert (await post("fm")).json()["ranking_strategy"] == "fm"
     finally:
         await client.aclose()
-        get_pipeline.cache_clear()
 
 
 def test_partial_profile_preserves_request_fields():
@@ -84,11 +82,17 @@ def test_partial_profile_preserves_request_fields():
     )
 
     db = MagicMock()
-    db.get.return_value = SimpleNamespace(
-        age="18-24", gender="F", occupation="artist", zip_code="98765", preferred_genres=["A"]
+    db.scalars.return_value.all.return_value = []
+    viewer = SimpleNamespace(
+        user_id=1,
+        age="18-24",
+        gender="F",
+        occupation="artist",
+        zip_code="98765",
+        preferred_genres=["A"],
     )
     request = UserFeaturesRequest(user_id=1, hist_movie_ids=[12], gender="M", preferred_genres=[])
-    user = enrich_user_features(request, db)
+    user = enrich_user_features(request, db, viewer)
     assert user["gender"] == "M"
     assert user["preferred_genres"] == []
     assert user["age"] == "18-24"
@@ -113,7 +117,35 @@ async def test_cached_history_precedes_cold_start(deployed, redis_client, monkey
         assert result.ranking_strategy == "deepfm"
         assert {item.movie_id for item in result.items} == set(deployed[8:])
 
-    redis_client.ltrim("user:108:history", 0, 1)
+    redis_client.set("user:108:live", '{"hist_movie_ids":[90,12]}')
     result = await pipeline.recommend({"user_id": 108, "hist_movie_ids": [38]})
     assert result.is_cold_start
     assert set(cold.await_args.args[0]["hist_movie_ids"]) == {90, 12, 38}
+
+
+def test_db_history_keeps_chronology_beyond_fifty_events():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.api.v1.endpoints.recommendations import (
+        UserFeaturesRequest,
+        enrich_user_features,
+    )
+    from app.models import Rating
+
+    engine = create_engine("sqlite://")
+    Rating.__table__.create(engine)
+    with Session(engine) as db:
+        db.connection().exec_driver_sql(
+            "CREATE TABLE movies (movie_id integer primary key, genres text, created_by integer, rating_count integer)"
+        )
+        db.add_all(
+            Rating(user_id=1, movie_id=i, timestamp=(61 - i) // 2, rating=7)
+            for i in range(60, 0, -1)
+        )
+        request = UserFeaturesRequest(
+            user_id=1, gender="F", age=25, occupation="0", zip_code="0", preferred_genres=[]
+        )
+        history = enrich_user_features(request, db, SimpleNamespace(user_id=1))["hist_movie_ids"]
+        assert len(history) == 60
+        assert history[:5] == [60, 58, 59, 56, 57]

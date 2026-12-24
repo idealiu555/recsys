@@ -30,10 +30,13 @@ def online_batch(schema, user, candidates=None):
     count = len(candidates) if candidates is not None else 1
     batch = {k: torch.tensor([encode(k, user.get(k))]).expand(count) for k in USER_FIELDS}
     history = [encode("movie_id", mid) for mid in (user.get("hist_movie_ids") or [])[-length:]]
-    genres = [g for mid in history for g in schema["genres"][mid]]
-    for k, values in (("hist_movie_id", history), ("hist_genres", genres)):
-        batch[k] = torch.tensor(padded(values, length)).expand(count, -1)
-    if candidates is not None:
+    ids = [schema["items"][mid][0] for mid in history]
+    batch["hist_movie_id"] = torch.tensor(padded(ids, length)).expand(count, -1)
+    if candidates is None:
+        # Only the retrieval tower pools a separate stream of genre IDs.
+        genres = [g for mid in history for g in schema["genres"][mid]]
+        batch["hist_genres"] = torch.tensor([padded(genres, length)])
+    else:
         rows = []
         for item in candidates:
             mid = encode("movie_id", item["movie_id"])

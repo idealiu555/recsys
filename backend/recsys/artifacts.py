@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import torch
 
@@ -19,6 +20,7 @@ def save(path, name, model, schema, dim, metrics):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "name": name,
+        "model_version": uuid4().hex,
         "schema": schema,
         "dim": dim,
         "weights": model.state_dict(),

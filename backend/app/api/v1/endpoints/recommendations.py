@@ -5,11 +5,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.config import settings
-from app.models import Movie, Rating, User
+from app.core.auth import optional_user
+from app.models import Movie, User
+from app.services.feedback import rating_history
 from online.pipeline import PipelineConfig, get_pipeline
 from online.ranking import RankerNotDeployed
 from recsys.models.registry import RANKERS
@@ -49,26 +52,26 @@ class RecommendationResponse(BaseModel):
     ranking_strategy: str
 
 
-def enrich_user_features(features: UserFeaturesRequest, db: Session) -> dict:
+def enrich_user_features(features: UserFeaturesRequest, db: Session, viewer: User | None) -> dict:
     user = features.model_dump()
-
-    if not features.hist_movie_ids:
-        recent = (
-            db.query(Rating.movie_id)
-            .filter(Rating.user_id == features.user_id)
-            .order_by(Rating.timestamp.desc(), Rating.movie_id.desc())
-            .limit(50)
-            .all()
-        )
-        user["hist_movie_ids"] = [row.movie_id for row in reversed(recent)]
-
-    fields = ("gender", "age", "occupation", "zip_code", "preferred_genres")
-    missing = [k for k in fields if user[k] is None or k not in features.model_fields_set]
-    if missing:
-        profile = db.get(User, features.user_id)
-        if profile:
-            for key in missing:
-                user[key] = getattr(profile, key)
+    fresh = (
+        select(Movie.movie_id)
+        .where(Movie.created_by.is_not(None), Movie.rating_count == 0)
+        .order_by(Movie.movie_id.desc())
+        .limit(10)
+    )
+    user["fresh_movie_ids"] = list(db.scalars(fresh))
+    if viewer is None:
+        return user
+    user["user_id"] = viewer.user_id
+    history = rating_history(db, viewer.user_id)
+    user.update(history)
+    if features.hist_movie_ids:
+        user["hist_movie_ids"] = features.hist_movie_ids
+    user["seen_movie_ids"] = history["hist_movie_ids"]
+    for field in ("gender", "age", "occupation", "zip_code", "preferred_genres"):
+        if user[field] is None or field not in features.model_fields_set:
+            user[field] = getattr(viewer, field)
     return user
 
 
@@ -85,19 +88,21 @@ def load_movies(db: Session, ids: list[int]) -> dict:
 async def recommend(
     features: UserFeaturesRequest,
     db: Annotated[Session, Depends(get_db)],
+    viewer: Annotated[User | None, Depends(optional_user)],
     recall_k: int = Query(default=100, ge=10, le=500, description="Recall candidates"),
-    ranking_model: str | None = Query(None, description="Ranker override"),
+    ranking_model: str | None = Query(None, description=f"Ranker override ({', '.join(RANKERS)})"),
     top_k: int = Query(default=20, ge=1, le=100, description="Final results"),
 ):
     """Return personalized movies with the strategy actually used."""
     if ranking_model is not None and ranking_model not in RANKERS:
         raise HTTPException(422, detail=f"可选精排模型: {', '.join(RANKERS)}")
 
-    user = (
-        await asyncio.to_thread(enrich_user_features, features, db)
-        if features.user_id is not None
-        else features.model_dump()
-    )
+    if features.user_id is not None:
+        if viewer is None:
+            raise HTTPException(401, "指定用户需要登录")
+        if features.user_id != viewer.user_id:
+            raise HTTPException(403, "不能请求其他用户的推荐")
+    user = await asyncio.to_thread(enrich_user_features, features, db, viewer)
     movies = {}
 
     async def item_features_provider(ids):
@@ -139,5 +144,5 @@ async def recommend(
 
 
 @router.get("/health")
-async def health():
+def health():
     return get_pipeline().get_health_status()

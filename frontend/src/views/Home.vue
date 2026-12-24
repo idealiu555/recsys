@@ -126,36 +126,25 @@ const onHeroImageError = (e) => {
   e.target.style.opacity = '0'
 }
 
-const fetchRecommendations = async () => {
-  if (!authStore.isAuthenticated || !authStore.user) {
-    forYouMovies.value = []
-    return
-  }
-  
-  loadingForYou.value = true
-  try {
-    const response = await movieApi.getRecommendations(authStore.user.user_id)
-    forYouMovies.value = response.data
-  } catch (error) {
-    console.error('Failed to fetch recommendations:', error)
-  } finally {
-    loadingForYou.value = false
-  }
-}
+watch(() => authStore.isAuthenticated && authStore.token, async (token, _, onCleanup) => {
+  forYouMovies.value = []
+  loadingForYou.value = Boolean(token)
+  if (!token) return
 
-watch(() => authStore.isAuthenticated, (isAuthenticated) => {
-  if (isAuthenticated) {
-    fetchRecommendations()
-  } else {
-    forYouMovies.value = []
+  const controller = new AbortController()
+  const { signal } = controller
+  onCleanup(() => controller.abort())
+  try {
+    const movies = await movieApi.getRecommendations(token, signal)
+    if (!signal.aborted) forYouMovies.value = movies
+  } catch (error) {
+    if (!signal.aborted) console.error('Failed to fetch recommendations:', error)
+  } finally {
+    if (!signal.aborted) loadingForYou.value = false
   }
-})
+}, { immediate: true })
 
 onMounted(async () => {
-  if (authStore.isAuthenticated) {
-    fetchRecommendations()
-  }
-
   // 获取轮播图的热门电影（主横幅使用计算属性）
   try {
     const response = await movieApi.getPopularMovies(30)

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from offline.deploy import deploy_local
+from offline.sampling import ranking_samples
 from offline.train import train
 from online.ranking import RankingService
 from recsys import config
@@ -20,14 +21,14 @@ async def test_switch_and_refresh(deployed):
     user = {"user_id": 108, "hist_movie_ids": [12, 90]}
 
     async def check(name):
-        predictor = load(config.DEPLOY / f"{name}.pt", name)
+        predictor = load(config.live_dir() / f"{name}.pt", name)
         batch = online_batch(predictor.schema, user, candidates)
         scores = predictor.model(batch).sigmoid().tolist()
         ranked = await service.rank(user, candidates, 3, name)
         assert [c["score"] for c in ranked] == pytest.approx(sorted(scores, reverse=True)[:3])
         assert all(c["recall_score"] == 0.3 and c["recall_type"] == "test" for c in ranked)
 
-    await asyncio.gather(check("fm"), check("deepfm"))
+    await asyncio.gather(*(check(name) for name in RANKERS))
     assert service.active_strategy == "deepfm"
     assert all(c["score"] == 0.3 for c in candidates)
     first = service.models["fm"].get()
@@ -36,7 +37,7 @@ async def test_switch_and_refresh(deployed):
     with pytest.raises(ValueError):
         await service.rank(user, candidates, strategy="typo")
     with pytest.raises(ValueError):
-        load(config.DEPLOY / "fm.pt", "deepfm")
+        load(config.live_dir() / "fm.pt", "deepfm")
 
 
 @pytest.mark.asyncio
@@ -53,7 +54,7 @@ async def test_sequence_ranker_plugin(dataset, samples, monkeypatch):
 
     monkeypatch.setitem(RANKERS, "sequence", SequenceRanker)
     monkeypatch.setattr(config, "DEFAULT_RANKER", "sequence")
-    train("sequence", samples, epochs=1)
+    train("sequence", ranking_samples(samples), epochs=1)
     deploy_local(["sequence"])
     service = RankingService()
     assert service.is_ready
